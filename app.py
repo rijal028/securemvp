@@ -1,6 +1,8 @@
 # =====================================================================
 # SECUREPIXEL & SECUREAUDIO 3.0 — STREAMLIT CLOUD PRODUCTION ENGINE
-# Exact Match: UI/UX HTML Dark Card + Dual ConvNeXtV2 + LP-Residual 1D CNN
+# Fixed:
+#   1. Native-Resolution GuardianPix (preserves CFA/shot noise) + 512px HunterPix
+#   2. Updated Supabase Publishable Key (sb_publishable_...) REST Headers
 # =====================================================================
 
 import io
@@ -23,6 +25,8 @@ import librosa
 import scipy.signal
 from huggingface_hub import hf_hub_download
 
+Image.MAX_IMAGE_PIXELS = None
+
 # ---------------------------------------------------------------------
 # KONFIGURASI HALAMAN & CUSTOM CSS (IDENTIK DENGAN VERSI HTML)
 # ---------------------------------------------------------------------
@@ -34,7 +38,6 @@ st.set_page_config(
 
 st.markdown("""
 <style>
-    /* Reset & Tema Dasar Identik dengan HTML */
     .stApp {
         background-color: #0f172a;
         color: #f8fafc;
@@ -45,8 +48,6 @@ st.markdown("""
         padding-top: 2.5rem !important;
         padding-bottom: 3rem !important;
     }
-    
-    /* Card Utama */
     .sp-header-card {
         background: #1e293b;
         padding: 28px 24px 18px 24px;
@@ -68,8 +69,6 @@ st.markdown("""
         margin: 0;
         line-height: 1.5;
     }
-
-    /* Penyesuaian Komponen Upload & Tombol Streamlit */
     [data-testid="stFileUploader"] {
         background: #1e293b;
         border: 2px dashed #475569;
@@ -92,8 +91,6 @@ st.markdown("""
         background-color: #0369a1;
         color: white;
     }
-
-    /* Kotak Hasil & Stempel Resmi */
     .verdict-box {
         background: #0f172a;
         border-radius: 12px;
@@ -118,15 +115,12 @@ st.markdown("""
     .stamp-origin { background: #1e3a8a; color: #93c5fd; border: 1px solid #3b82f6; }
     .stamp-inconclusive { background: #78350f; color: #fde68a; border: 1px solid #f59e0b; }
     .stamp-neutral { background: #334155; color: #cbd5e1; border: 1px solid #475569; }
-
     .verdict-desc {
         color: #cbd5e1;
         font-size: 14px;
         margin: 0;
         line-height: 1.5;
     }
-
-    /* Grid Dual-Track Video */
     .video-split-grid {
         display: grid;
         grid-template-columns: 1fr 1fr;
@@ -214,7 +208,6 @@ class BioAcoustic1DNet(nn.Module):
 
 @st.cache_resource(show_spinner="Initializing SecurePixel & SecureAudio Forensic Engines...")
 def load_all_forensic_experts():
-    # --- A. Muat Visual Dual-Expert ---
     HF_VISUAL_REPO_ID = "rijal028/securepixel-dual-expert-weights"
     v_hunter_path = hf_hub_download(repo_id=HF_VISUAL_REPO_ID, filename="securepixel_hunter_512px.pt")
     v_guardian_path = hf_hub_download(repo_id=HF_VISUAL_REPO_ID, filename="securepixel_guardian_512px.pt")
@@ -228,13 +221,12 @@ def load_all_forensic_experts():
         ).to(device)
         sd = torch.load(w_path, map_location=device)
         m.load_state_dict({k.replace("module.", ""): v for k, v in sd.items()})
-        m.eval()
+        m.to(torch.float32).eval()
         return m
 
     hunter_v = build_v_expert(v_hunter_path)
     guardian_v = build_v_expert(v_guardian_path)
 
-    # --- B. Muat Audio Dual-Expert ---
     HF_AUDIO_REPO_ID = "rijal028/secureaudio-biophysics-dualexpert-lp"
     a_guardian_path = hf_hub_download(repo_id=HF_AUDIO_REPO_ID, filename="guardian_biophysics_ep100lp.pt")
     a_hunter_path = hf_hub_download(repo_id=HF_AUDIO_REPO_ID, filename="hunter_biophysics_ep100lp.pt")
@@ -243,7 +235,7 @@ def load_all_forensic_experts():
         m = BioAcoustic1DNet().to(device)
         sd = torch.load(w_path, map_location=device)
         m.load_state_dict({k.replace("module.", ""): v for k, v in sd.items()})
-        m.eval()
+        m.to(torch.float32).eval()
         return m
 
     guardian_a = build_a_expert(a_guardian_path)
@@ -253,8 +245,15 @@ def load_all_forensic_experts():
 
 hunter_visual, guardian_visual, audio_hunter, audio_guardian = load_all_forensic_experts()
 
-eval_tf = transforms.Compose([
+# Transform khusus HunterPix (512px untuk deteksi artefak generator global)
+tf_hunter = transforms.Compose([
     transforms.Resize((512, 512), interpolation=transforms.InterpolationMode.BILINEAR),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+])
+
+# Transform khusus GuardianPix (Native Resolution tanpa resize agar pola CFA/shot noise tidak rusak)
+tf_guardian_native = transforms.Compose([
     transforms.ToTensor(),
     transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
 ])
@@ -299,10 +298,20 @@ def evaluate_single_image(raw_bytes: bytes):
     if laplacian_var < 3.0:
         return "INCONCLUSIVE", "Extreme blur prevents reliable forensic attribution."
 
-    tensor_input = eval_tf(pil_img).unsqueeze(0).to(device)
+    # Batasi sisi maksimal 2560px di CPU agar RAM Codespaces tidak meledak pada foto 50MP
+    w, h = pil_img.size
+    if max(w, h) > 2560:
+        scale = 2560.0 / max(w, h)
+        guardian_pil = pil_img.resize((int(w * scale), int(h * scale)), Image.Resampling.BILINEAR)
+    else:
+        guardian_pil = pil_img
+
+    tensor_hunter = tf_hunter(pil_img).unsqueeze(0).to(device)
+    tensor_guardian = tf_guardian_native(guardian_pil).unsqueeze(0).to(device)
+
     with torch.no_grad():
-        probs_hunt = torch.softmax(hunter_visual(tensor_input), dim=-1)[0]
-        probs_guard = torch.softmax(guardian_visual(tensor_input), dim=-1)[0]
+        probs_hunt = torch.softmax(hunter_visual(tensor_hunter), dim=-1)[0]
+        probs_guard = torch.softmax(guardian_visual(tensor_guardian), dim=-1)[0]
         h_ai = float(probs_hunt[0].item())
         g_real = float(probs_guard[1].item())
 
@@ -385,7 +394,6 @@ def evaluate_audio_array(w):
         return "INCONCLUSIVE", f"Ambiguous acoustic signals (Guardian: {mean_g:.4f}, Hunter: {mean_h:.4f}); system safely abstained."
 
 def evaluate_video_dual_track(raw_bytes: bytes):
-    """Mengekstrak hingga 6 keyframe (voting >=50% persis versi JS) + 12 detik Audio Track"""
     with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp_vid:
         tmp_vid.write(raw_bytes)
         vid_path = tmp_vid.name
@@ -409,7 +417,7 @@ def evaluate_video_dual_track(raw_bytes: bytes):
             if not ret:
                 continue
             valid_frames += 1
-            _, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+            _, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
             f_verdict, _ = evaluate_single_image(buf.tobytes())
             if f_verdict == "LIKELY AI-GENERATED":
                 ai_votes += 1
@@ -426,7 +434,6 @@ def evaluate_video_dual_track(raw_bytes: bytes):
             elif natural_votes >= threshold:
                 v_verdict = "LIKELY NATURAL CAPTURE"
 
-        # Ekstraksi maksimal 12 detik audio @ 16kHz mono (persis Web Audio API di JS)
         cmd = [
             "ffmpeg", "-y", "-i", vid_path, "-vn",
             "-t", "12", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", wav_path
@@ -492,7 +499,6 @@ if uploaded_file is not None:
     is_audio = mime_type.startswith("audio/") or fname_lower.endswith((".mp3", ".wav", ".ogg", ".m4a", ".aac", ".opus", ".flac"))
     is_image = not (is_video or is_audio)
 
-    # Preview Media
     if is_video:
         st.video(raw_bytes)
     elif is_audio:
@@ -503,7 +509,6 @@ if uploaded_file is not None:
     st.markdown(f'<div class="preview-meta">{uploaded_file.name} ({size_mb:.2f} MB)</div>', unsafe_allow_html=True)
 
     if st.button("Verify Authenticity"):
-        # 1. C2PA Quick Check (Untuk Gambar & Video)
         c2pa_hit = False
         if not is_audio:
             with st.spinner("Checking file credentials..."):
@@ -523,7 +528,6 @@ if uploaded_file is not None:
                             "desc": "Valid cryptographic provenance seal confirmed."
                         }
 
-        # 2. Alur Inferensi Berdasarkan Jenis Media
         if not c2pa_hit:
             if is_video:
                 with st.spinner("Analyzing video frames & acoustic track..."):
@@ -587,7 +591,6 @@ if uploaded_file is not None:
             </div>
             """, unsafe_allow_html=True)
 
-        # Bagian Discrepancy & Redress (Supabase Direct REST API)
         with st.expander("🚩 Believe this result is inaccurate? Flag Result"):
             issue_label = st.selectbox(
                 "Issue Type:",
@@ -603,9 +606,10 @@ if uploaded_file is not None:
                 placeholder="e.g., Captured on Sony A7IV or recorded via WhatsApp..."
             )
             if st.button("Submit Feedback"):
+                # ⚠️ GANTI URL DI BAWAH DENGAN PROJECT URL BARU DARI DASHBOARD SUPABASE KAMU
                 SUPABASE_URL = "https://sihzvffweusqdsszgmcd.supabase.co"
-                SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InNpaHp2ZmZ3ZXVzcWRzc3pnbWNkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODk2MDczNzEsImV4cCI6MjEwNTE4MzM3MX0.xJ5vZa5HOW349_UJ7nVUfM97DHvcuYZLvxzqL6mIy4g"
-                
+                SUPABASE_KEY = "sb_publishable_fSr58AslVlSPB92rmEgmzg_A3aiNqnN"
+
                 phash_val = compute_perceptual_hash(raw_bytes, is_image)
                 media_str = "video" if is_video else ("audio" if is_audio else "image")
                 payload = {
@@ -618,7 +622,6 @@ if uploaded_file is not None:
                 }
                 headers = {
                     "apikey": SUPABASE_KEY,
-                    "Authorization": f"Bearer {SUPABASE_KEY}",
                     "Content-Type": "application/json",
                     "Prefer": "return=minimal"
                 }
@@ -627,6 +630,6 @@ if uploaded_file is not None:
                     if r.status_code in (200, 201, 204):
                         st.success("Feedback recorded. Zero biometric or personal media was stored.")
                     else:
-                        st.error(f"Failed to submit feedback (Status {r.status_code}).")
+                        st.error(f"Failed to submit feedback (Status {r.status_code}): {r.text}")
                 except Exception as e:
                     st.error(f"Error submitting feedback: {str(e)}")
