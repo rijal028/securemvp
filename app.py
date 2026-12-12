@@ -1,8 +1,5 @@
 # =====================================================================
 # SECUREPIXEL & SECUREAUDIO 3.0 — STREAMLIT CLOUD PRODUCTION ENGINE
-# Fixed:
-#   1. Native-Resolution GuardianPix (preserves CFA/shot noise) + 512px HunterPix
-#   2. Updated Supabase Publishable Key (sb_publishable_...) REST Headers
 # =====================================================================
 
 import io
@@ -28,7 +25,7 @@ from huggingface_hub import hf_hub_download
 Image.MAX_IMAGE_PIXELS = None
 
 # ---------------------------------------------------------------------
-# KONFIGURASI HALAMAN & CUSTOM CSS (IDENTIK DENGAN VERSI HTML)
+# KONFIGURASI HALAMAN & CUSTOM CSS
 # ---------------------------------------------------------------------
 st.set_page_config(
     page_title="SecurePixel - Media Authenticity Verifier",
@@ -245,14 +242,12 @@ def load_all_forensic_experts():
 
 hunter_visual, guardian_visual, audio_hunter, audio_guardian = load_all_forensic_experts()
 
-# Transform khusus HunterPix (512px untuk deteksi artefak generator global)
 tf_hunter = transforms.Compose([
     transforms.Resize((512, 512), interpolation=transforms.InterpolationMode.BILINEAR),
     transforms.ToTensor(),
     transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
 ])
 
-# Transform khusus GuardianPix (Native Resolution tanpa resize agar pola CFA/shot noise tidak rusak)
 tf_guardian_native = transforms.Compose([
     transforms.ToTensor(),
     transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
@@ -291,14 +286,13 @@ def evaluate_single_image(raw_bytes: bytes):
     try:
         pil_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
     except Exception:
-        return "INCONCLUSIVE", "Corrupted or unsupported image file."
+        return "INCONCLUSIVE", "Corrupted or unsupported image file.", 0.0
 
     gray_np = np.array(pil_img.convert("L"))
     laplacian_var = float(cv2.Laplacian(gray_np, cv2.CV_64F).var())
     if laplacian_var < 3.0:
-        return "INCONCLUSIVE", "Extreme blur prevents reliable forensic attribution."
+        return "INCONCLUSIVE", "Extreme blur prevents reliable forensic attribution.", 0.0
 
-    # Batasi sisi maksimal 2560px di CPU agar RAM Codespaces tidak meledak pada foto 50MP
     w, h = pil_img.size
     if max(w, h) > 2560:
         scale = 2560.0 / max(w, h)
@@ -316,13 +310,13 @@ def evaluate_single_image(raw_bytes: bytes):
         g_real = float(probs_guard[1].item())
 
     if h_ai >= 0.45 and g_real >= 0.60:
-        return "INCONCLUSIVE", "Ambiguous forensic signals; system safely abstained."
+        return "INCONCLUSIVE", "Ambiguous forensic signals; system safely abstained.", round(max(h_ai, g_real), 4)
     elif (h_ai >= 0.85 and g_real < 0.60) or (h_ai >= 0.65 and g_real < 0.50) or (h_ai >= 0.55 and g_real <= 0.35):
-        return "LIKELY AI-GENERATED", "Synthetic latent generative traits identified."
+        return "LIKELY AI-GENERATED", "Synthetic latent generative traits identified.", round(h_ai, 4)
     elif (g_real >= 0.70 and h_ai < 0.35) or (g_real >= 0.55 and h_ai <= 0.35):
-        return "LIKELY NATURAL CAPTURE", "Physical camera sensor optical noise confirmed."
+        return "LIKELY NATURAL CAPTURE", "Physical camera sensor optical noise confirmed.", round(g_real, 4)
     else:
-        return "INCONCLUSIVE", "Ambiguous forensic signals; system safely abstained."
+        return "INCONCLUSIVE", "Ambiguous forensic signals; system safely abstained.", round(max(h_ai, g_real), 4)
 
 def decode_any_audio_payload(raw_bytes: bytes):
     cmd = ["ffmpeg", "-y", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1"]
@@ -350,7 +344,7 @@ def evaluate_audio_array(w):
     w = w - np.mean(w)
 
     if len(w) < PATCH_SIZE:
-        return "INCONCLUSIVE", "Audio sample is too short (< 128ms) for forensic analysis."
+        return "INCONCLUSIVE", "Audio sample is too short (< 128ms) for forensic analysis.", 0.0
 
     try:
         a_coeffs = librosa.lpc(w, order=16)
@@ -374,7 +368,7 @@ def evaluate_audio_array(w):
                 break
 
         if len(patches) == 0:
-            return "INCONCLUSIVE", "Audio contains purely silent or corrupted signal."
+            return "INCONCLUSIVE", "Audio contains purely silent or corrupted signal.", 0.0
 
         batch_tensors = torch.tensor(np.array(patches), dtype=torch.float32).to(device)
         with torch.no_grad():
@@ -384,14 +378,14 @@ def evaluate_audio_array(w):
         mean_g = float(np.mean(p_g))
         mean_h = float(np.mean(p_h))
     except Exception as e:
-        return "INCONCLUSIVE", f"Signal extraction error: {str(e)}"
+        return "INCONCLUSIVE", f"Signal extraction error: {str(e)}", 0.0
 
     if mean_h >= 0.60 and (mean_h - mean_g) >= 0.20:
-        return "LIKELY AI-GENERATED", f"Synthetic vocoder artifacts identified (Hunter: {mean_h:.4f}, Guardian: {mean_g:.4f})."
+        return "LIKELY AI-GENERATED", f"Synthetic vocoder artifacts identified (Hunter: {mean_h:.4f}, Guardian: {mean_g:.4f}).", round(mean_h, 4)
     elif mean_g >= 0.50 and (mean_g - mean_h) >= 0.10:
-        return "LIKELY NATURAL CAPTURE", f"Physical acoustic sensor capture verified (Guardian: {mean_g:.4f}, Hunter: {mean_h:.4f})."
+        return "LIKELY NATURAL CAPTURE", f"Physical acoustic sensor capture verified (Guardian: {mean_g:.4f}, Hunter: {mean_h:.4f}).", round(mean_g, 4)
     else:
-        return "INCONCLUSIVE", f"Ambiguous acoustic signals (Guardian: {mean_g:.4f}, Hunter: {mean_h:.4f}); system safely abstained."
+        return "INCONCLUSIVE", f"Ambiguous acoustic signals (Guardian: {mean_g:.4f}, Hunter: {mean_h:.4f}); system safely abstained.", round(max(mean_h, mean_g), 4)
 
 def evaluate_video_dual_track(raw_bytes: bytes):
     with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp_vid:
@@ -409,6 +403,7 @@ def evaluate_video_dual_track(raw_bytes: bytes):
         ai_votes = 0
         natural_votes = 0
         valid_frames = 0
+        frame_confs = []
 
         for i in range(1, frame_count + 1):
             target_sec = min(i, max(0.1, (total_frames / fps) - 0.1)) if fps > 0 else 0
@@ -418,7 +413,8 @@ def evaluate_video_dual_track(raw_bytes: bytes):
                 continue
             valid_frames += 1
             _, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
-            f_verdict, _ = evaluate_single_image(buf.tobytes())
+            f_verdict, _, f_conf = evaluate_single_image(buf.tobytes())
+            frame_confs.append(f_conf)
             if f_verdict == "LIKELY AI-GENERATED":
                 ai_votes += 1
             elif f_verdict == "LIKELY NATURAL CAPTURE":
@@ -434,6 +430,8 @@ def evaluate_video_dual_track(raw_bytes: bytes):
             elif natural_votes >= threshold:
                 v_verdict = "LIKELY NATURAL CAPTURE"
 
+        v_conf = round(float(np.mean(frame_confs)), 4) if frame_confs else 0.0
+
         cmd = [
             "ffmpeg", "-y", "-i", vid_path, "-vn",
             "-t", "12", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", wav_path
@@ -444,9 +442,9 @@ def evaluate_video_dual_track(raw_bytes: bytes):
             a_verdict, a_desc = "NO_AUDIO_STREAM", "No audio stream detected."
         else:
             wav_data, _ = sf.read(wav_path, dtype='float32')
-            a_verdict, a_desc = evaluate_audio_array(wav_data)
+            a_verdict, a_desc, _ = evaluate_audio_array(wav_data)
 
-        return v_verdict, a_verdict, a_desc
+        return v_verdict, a_verdict, a_desc, v_conf
     finally:
         if os.path.exists(vid_path):
             os.remove(vid_path)
@@ -519,45 +517,50 @@ if uploaded_file is not None:
                         st.session_state.last_result = {
                             "mode": "single",
                             "verdict": "LIKELY AI-GENERATED",
-                            "desc": "Synthetic credentials detected in file header."
+                            "desc": "Synthetic credentials detected in file header.",
+                            "confidence": 1.0
                         }
                     else:
                         st.session_state.last_result = {
                             "mode": "single",
                             "verdict": "VERIFIED ORIGIN",
-                            "desc": "Valid cryptographic provenance seal confirmed."
+                            "desc": "Valid cryptographic provenance seal confirmed.",
+                            "confidence": 1.0
                         }
 
         if not c2pa_hit:
             if is_video:
                 with st.spinner("Analyzing video frames & acoustic track..."):
-                    v_verd, a_verd, a_desc = evaluate_video_dual_track(raw_bytes)
+                    v_verd, a_verd, a_desc, v_conf = evaluate_video_dual_track(raw_bytes)
                     st.session_state.last_result = {
                         "mode": "video",
                         "verdict": v_verd,
                         "v_verdict": v_verd,
                         "a_verdict": a_verd,
-                        "a_desc": a_desc
+                        "a_desc": a_desc,
+                        "confidence": v_conf
                     }
             elif is_audio:
                 with st.spinner("Verifying acoustic dynamics..."):
                     wav = decode_any_audio_payload(raw_bytes)
                     if wav is None:
-                        verd, desc = "INCONCLUSIVE", "Corrupted or unsupported audio payload."
+                        verd, desc, conf = "INCONCLUSIVE", "Corrupted or unsupported audio payload.", 0.0
                     else:
-                        verd, desc = evaluate_audio_array(wav)
+                        verd, desc, conf = evaluate_audio_array(wav)
                     st.session_state.last_result = {
                         "mode": "single",
                         "verdict": verd,
-                        "desc": desc
+                        "desc": desc,
+                        "confidence": conf
                     }
             else:
                 with st.spinner("Analyzing image sensor characteristics..."):
-                    verd, desc = evaluate_single_image(raw_bytes)
+                    verd, desc, conf = evaluate_single_image(raw_bytes)
                     st.session_state.last_result = {
                         "mode": "single",
                         "verdict": verd,
-                        "desc": desc
+                        "desc": desc,
+                        "confidence": conf
                     }
 
     # -----------------------------------------------------------------
@@ -606,7 +609,6 @@ if uploaded_file is not None:
                 placeholder="e.g., Captured on Sony A7IV or recorded via WhatsApp..."
             )
             if st.button("Submit Feedback"):
-                # ⚠️ GANTI URL DI BAWAH DENGAN PROJECT URL BARU DARI DASHBOARD SUPABASE KAMU
                 SUPABASE_URL = "https://sihzvffweusqdsszgmcd.supabase.co"
                 SUPABASE_KEY = "sb_publishable_fSr58AslVlSPB92rmEgmzg_A3aiNqnN"
 
@@ -618,6 +620,7 @@ if uploaded_file is not None:
                     "reported_error": issue_label[0],
                     "user_notes": user_notes.strip(),
                     "system_verdict": res.get("verdict", "UNKNOWN"),
+                    "system_confidence": float(res.get("confidence", 0.0)),
                     "is_verified": False
                 }
                 headers = {
